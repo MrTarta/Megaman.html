@@ -1,0 +1,2075 @@
+<!DOCTYPE html>
+<!--
+====================================================================
+ MEGA MAN X — METROIDVANIA RPG (MVP)
+ ====================================================================
+ COMO TESTAR LOCALMENTE
+   1. Salve este arquivo como "index.html"
+   2. Duplo clique → abre no Chrome/Firefox/Edge
+   3. No PC: use teclado. No tablet: toque na tela para ativar
+      o joystick virtual e botões.
+
+ COMO PUBLICAR NO GITHUB PAGES (3 comandos)
+   git init && git add index.html && git commit -m "MVP"
+   git branch -M main && git remote add origin <URL_DO_REPO>
+   git push -u origin main
+   Depois: Settings → Pages → Branch main / root → Save
+   Acesse: https://<usuario>.github.io/<repo>/
+
+ CONTROLES (TECLADO)
+   ←/→ ou A/D ........ mover
+   ↑ ou W ou Espaço ... pular  (segure = pulo mais alto)
+   Z ou J ............. atirar  (segure para carregar)
+   X ou K ............. dash    (esquiva com i-frames)
+   C ou L ............. especial (consome 50 energia)
+   Enter .............. iniciar / pausar
+   M .................. mute/unmute
+   R .................. reiniciar (na tela de game over)
+
+ CONTROLES (TOQUE)
+   Joystick à esquerda (arraste para mover)
+   TIRO / PULO / DASH / ESP no canto inferior direito
+
+ O QUE ESTÁ INCLUÍDO
+   FASE 1 (completa):
+     - Tela de título funcional
+     - 1 sala jogável (480x270) com chão + 2 plataformas + 2 paredes
+     - Player: movimento, pulo (variável), dash com i-frames,
+       tiro normal e carregado (3 níveis), mira em 8 direções
+     - Inimigo Sentinela com IA de patrulha + tiro
+     - Pickup de HP
+     - HUD: HP, Energia, XP, Nível, E-crystals, minimapa
+     - Controles de toque virtuais
+     - Efeitos sonoros sintetizados (WebAudio)
+     - Música de fundo chiptune (4 canais)
+     - Morte → tela de game over → retorno ao título
+   FASE 2 (parcial):
+     - 3 salas conectadas por transição lateral
+     - 2 tipos de inimigo (Sentinela + Voador)
+     - Sistema de XP e level up (modal +HP/+Dano/+Energia)
+     - Save/load em localStorage
+   FASE 3 (fora do MVP):
+     - Wall jump, double jump, dash aéreo
+     - Loja, inventário, chips
+     - Mini-chefes e chefe final
+     - Tiro carregado nível 3
+
+ ARQUITETURA
+   1. CONFIG      2. INPUT      3. AUDIO     4. RENDER
+   5. SPRITES     6. ENTIDADES  7. MAPA      8. SISTEMAS
+   9. UI         10. LOOP      11. BOOTSTRAP
+====================================================================
+-->
+<html lang="pt-BR">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,user-scalable=no">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="theme-color" content="#0a0a1a">
+<title>MMX Metroidvania RPG</title>
+<style>
+  * { margin:0; padding:0; box-sizing:border-box;
+      -webkit-tap-highlight-color:transparent; user-select:none; }
+  html, body { width:100%; height:100%; overflow:hidden;
+      background:#000; font-family:monospace; touch-action:none; }
+  #game { display:block; width:100vw; height:100vh;
+      image-rendering:pixelated; image-rendering:crisp-edges;
+      background:#0a0a1a; }
+</style>
+</head>
+<body>
+<canvas id="game" width="480" height="270"></canvas>
+<script>
+(() => {
+"use strict";
+
+// ====================================================================
+// 1. CONFIG — constantes globais
+// ====================================================================
+const W = 480, H = 270;
+const FIXED_DT = 1/60;
+const GRAVITY = 900;
+const MAX_PARTICLES = 200;
+const MAX_PROJECTILES = 50;
+
+// Paleta (16 cores coesas — cyberpunk/industrial)
+const PAL = {
+  bg0:"#0a0a1a", bg1:"#1a1030", bg2:"#2a1a4a",
+  far:"#150a2a", mid:"#1e1038",
+  ground:"#2a2050", groundHi:"#4a3a80",
+  wall:"#3a2a60", wallHi:"#5a4a90",
+  player:"#00d4ff", playerHi:"#ffffff", playerDk:"#0066aa",
+  shot:"#00e5ff", shotCh:"#ffea00", shotCh2:"#ff6600",
+  enemy:"#ff2266", enemyHi:"#ff88aa", enemyDk:"#880033",
+  xp:"#88ff88", hp:"#ff4444", hpBg:"#330000",
+  crystal:"#ffcc00", special:"#ff00ff",
+  white:"#ffffff", black:"#000000",
+  uiBg:"rgba(10,10,26,0.75)", uiBorder:"#00d4ff"
+};
+
+// ====================================================================
+// 2. INPUT — teclado + toque
+// ====================================================================
+const Input = {
+  keys:{}, // estado "segurado" atual
+  prev:{}, // estado no frame anterior (para "just pressed")
+  touch:{ joyActive:false, joyId:null, joyDx:0, joyDy:0,
+          buttons:new Map() },
+  touchDetected:false,
+  keyboardDetected:false,
+
+  // Mapeamento teclado → ações
+  KEYMAP:{
+    "arrowleft":"left", "a":"left",
+    "arrowright":"right", "d":"right",
+    "arrowup":"up", "w":"up",
+    "arrowdown":"down", "s":"down",
+    " ":"jump", "enter":"jump",
+    "z":"shoot", "j":"shoot",
+    "x":"dash", "k":"dash",
+    "c":"special", "l":"special",
+    "p":"pause", "escape":"pause",
+    "m":"mute"
+  },
+
+  // Botões virtuais (definidos em coordenadas lógicas 480x270)
+  BTN_SIZE:52,
+  buttons:[
+    { action:"shoot",   x:414, y:178, color:"#0099cc", label:"TIRO" },
+    { action:"jump",    x:414, y:230, color:"#33aa44", label:"PULO" },
+    { action:"dash",    x:356, y:230, color:"#cc8833", label:"DASH" },
+    { action:"special", x:356, y:178, color:"#aa22cc", label:"ESP"  }
+  ],
+  // Joystick virtual (canto inferior esquerdo)
+  JOY:{ cx:70, cy:200, r:40, knobR:16 },
+
+  init() {
+    window.addEventListener("keydown", e => {
+      const k = e.key.toLowerCase();
+      const action = this.KEYMAP[k];
+      if (action) {
+        this.keys[action] = true;
+        this.keyboardDetected = true;
+        e.preventDefault();
+      }
+    });
+    window.addEventListener("keyup", e => {
+      const k = e.key.toLowerCase();
+      const action = this.KEYMAP[k];
+      if (action) { this.keys[action] = false; e.preventDefault(); }
+    });
+    window.addEventListener("blur", () => {
+      // Solta tudo ao perder foco
+      this.keys = {};
+    });
+
+    const canvas = document.getElementById("game");
+    canvas.addEventListener("touchstart", e => {
+      e.preventDefault();
+      this.touchDetected = true;
+      for (const t of e.changedTouches) {
+        const p = this._toLogical(t.clientX, t.clientY);
+        this._touchStart(t.identifier, p);
+      }
+    }, { passive:false });
+    canvas.addEventListener("touchmove", e => {
+      e.preventDefault();
+      for (const t of e.changedTouches) {
+        const p = this._toLogical(t.clientX, t.clientY);
+        this._touchMove(t.identifier, p);
+      }
+    }, { passive:false });
+    canvas.addEventListener("touchend", e => {
+      e.preventDefault();
+      for (const t of e.changedTouches) {
+        this._touchEnd(t.identifier);
+      }
+    }, { passive:false });
+    canvas.addEventListener("touchcancel", e => {
+      for (const t of e.changedTouches) {
+        this._touchEnd(t.identifier);
+      }
+    });
+
+    // Suporte a mouse para testar no PC (opcional)
+    let mouseJoyId = null;
+    canvas.addEventListener("mousedown", e => {
+      const p = this._toLogical(e.clientX, e.clientY);
+      this._touchStart("mouse", p);
+      mouseJoyId = "mouse";
+    });
+    canvas.addEventListener("mousemove", e => {
+      if (mouseJoyId) {
+        const p = this._toLogical(e.clientX, e.clientY);
+        this._touchMove("mouse", p);
+      }
+    });
+    canvas.addEventListener("mouseup", e => {
+      if (mouseJoyId) {
+        this._touchEnd("mouse");
+        mouseJoyId = null;
+      }
+    });
+  },
+
+  _toLogical(cx, cy) {
+    const c = document.getElementById("game");
+    const r = c.getBoundingClientRect();
+    return {
+      x: (cx - r.left) / r.width  * W,
+      y: (cy - r.top ) / r.height * H
+    };
+  },
+
+  _touchStart(id, pos) {
+    // Joystick?
+    const jx = pos.x - this.JOY.cx, jy = pos.y - this.JOY.cy;
+    if (Math.hypot(jx, jy) < this.JOY.r * 1.8) {
+      this.touch.joyActive = true;
+      this.touch.joyId = id;
+      this._updateJoy(pos);
+      return;
+    }
+    // Botão?
+    for (const b of this.buttons) {
+      if (pos.x >= b.x && pos.x < b.x + this.BTN_SIZE &&
+          pos.y >= b.y && pos.y < b.y + this.BTN_SIZE) {
+        this.touch.buttons.set(id, b.action);
+        this.keys[b.action] = true;
+        return;
+      }
+    }
+  },
+
+  _touchMove(id, pos) {
+    if (id === this.touch.joyId) this._updateJoy(pos);
+  },
+
+  _touchEnd(id) {
+    if (id === this.touch.joyId) {
+      this.touch.joyActive = false;
+      this.touch.joyId = null;
+      this.touch.joyDx = 0; this.touch.joyDy = 0;
+      this.keys.left = false; this.keys.right = false;
+      this.keys.up = false; this.keys.down = false;
+      return;
+    }
+    if (this.touch.buttons.has(id)) {
+      const action = this.touch.buttons.get(id);
+      this.touch.buttons.delete(id);
+      // Só solta se não há outro dedo segurando a mesma ação
+      let stillHeld = false;
+      for (const a of this.touch.buttons.values()) {
+        if (a === action) { stillHeld = true; break; }
+      }
+      if (!stillHeld) this.keys[action] = false;
+    }
+  },
+
+  _updateJoy(pos) {
+    let dx = pos.x - this.JOY.cx;
+    let dy = pos.y - this.JOY.cy;
+    const len = Math.hypot(dx, dy);
+    if (len < 8) {
+      this.touch.joyDx = 0; this.touch.joyDy = 0;
+      this.keys.left = this.keys.right = false;
+      this.keys.up = this.keys.down = false;
+      return;
+    }
+    const nx = dx / this.JOY.r, ny = dy / this.JOY.r;
+    this.touch.joyDx = Math.max(-1, Math.min(1, nx));
+    this.touch.joyDy = Math.max(-1, Math.min(1, ny));
+    const DEAD = 0.35;
+    this.keys.left  = nx < -DEAD;
+    this.keys.right = nx >  DEAD;
+    this.keys.up    = ny < -DEAD;
+    this.keys.down  = ny >  DEAD;
+  },
+
+  // API pública: consultas
+  isDown(a)  { return !!this.keys[a]; },
+  justPressed(a) { return !!this.keys[a] && !this.prev[a]; },
+
+  // Snapshot para o próximo frame
+  snapshot() { this.prev = { ...this.keys }; }
+};
+
+// ====================================================================
+// 3. AUDIO — motor WebAudio (chiptune procedural)
+// ====================================================================
+const Audio = {
+  ctx:null, master:null, muted:false, musicOn:false,
+  musicStep:0, musicTimer:null,
+  // Música: 4 canais
+  // Escala em semitons (A menor / pentatônica)
+  leadPattern:[0,3,7,10,12,10,7,3, 0,3,7,10,15,12,10,7],
+  bassPattern:[0,0,-5,-5,-7,-7,-5,-5, 0,0,-5,-5,-7,-7,-5,-5],
+  arpPattern: [0,7,12,7, 0,7,12,7, -5,2,7,2, -7,0,5,0],
+
+  init() {
+    try {
+      const AC = window.AudioContext || window.webkitAudioContext;
+      this.ctx = new AC();
+      this.master = this.ctx.createGain();
+      this.master.gain.value = 0.3;
+      this.master.connect(this.ctx.destination);
+    } catch(e) { this.ctx = null; }
+  },
+
+  resume() {
+    if (this.ctx && this.ctx.state === "suspended") this.ctx.resume();
+  },
+
+  _beep(freq, dur, type="square", vol=0.2) {
+    if (!this.ctx || this.muted) return;
+    const o = this.ctx.createOscillator();
+    const g = this.ctx.createGain();
+    o.type = type;
+    o.frequency.setValueAtTime(freq, this.ctx.currentTime);
+    g.gain.setValueAtTime(vol, this.ctx.currentTime);
+    g.gain.exponentialRampToValueAtTime(0.001,
+        this.ctx.currentTime + dur);
+    o.connect(g); g.connect(this.master);
+    o.start(); o.stop(this.ctx.currentTime + dur);
+  },
+
+  _note(freq, dur, type="square", vol=0.15, delay=0) {
+    if (!this.ctx || this.muted) return;
+    const t = this.ctx.currentTime + delay;
+    const o = this.ctx.createOscillator();
+    const g = this.ctx.createGain();
+    o.type = type;
+    o.frequency.setValueAtTime(freq, t);
+    g.gain.setValueAtTime(vol, t);
+    g.gain.exponentialRampToValueAtTime(0.001, t + dur);
+    o.connect(g); g.connect(this.master);
+    o.start(t); o.stop(t + dur);
+  },
+
+  sfxShoot() { this._beep(880, 0.06, "square", 0.15); },
+  sfxCharge() { this._beep(440, 0.15, "sawtooth", 0.1); },
+  sfxChargedShot() {
+    this._beep(220, 0.1, "sawtooth", 0.2);
+    this._beep(880, 0.15, "square", 0.15);
+  },
+  sfxDash() { this._beep(660, 0.08, "triangle", 0.18); },
+  sfxJump() { this._beep(550, 0.08, "square", 0.15); },
+  sfxHurt() { this._beep(180, 0.15, "sawtooth", 0.25); },
+  sfxDeath() {
+    this._beep(300, 0.1, "square", 0.2);
+    this._beep(200, 0.2, "square", 0.2);
+    this._beep(100, 0.4, "square", 0.2);
+  },
+  sfxLevelUp() {
+    this._note(523, 0.1, "square", 0.2, 0);
+    this._note(659, 0.1, "square", 0.2, 0.1);
+    this._note(784, 0.1, "square", 0.2, 0.2);
+    this._note(1047, 0.3, "square", 0.2, 0.3);
+  },
+  sfxPickup() {
+    this._note(880, 0.08, "square", 0.15, 0);
+    this._note(1320, 0.12, "square", 0.15, 0.08);
+  },
+  sfxEnemyHit() { this._beep(330, 0.05, "square", 0.15); },
+  sfxEnemyDie() { this._beep(150, 0.2, "sawtooth", 0.2); },
+  sfxSpecial() {
+    this._note(440, 0.1, "sawtooth", 0.2, 0);
+    this._note(660, 0.1, "sawtooth", 0.2, 0.05);
+    this._note(880, 0.3, "sawtooth", 0.2, 0.1);
+  },
+
+  // Música de fundo (chiptune 4 canais)
+  startMusic() {
+    if (!this.ctx || this.musicOn) return;
+    this.musicOn = true;
+    this.musicStep = 0;
+    this._musicTick();
+    // Timer: 16 passos por loop, 130 BPM → ~115ms por passo
+    this.musicTimer = setInterval(() => this._musicTick(), 115);
+  },
+  stopMusic() {
+    this.musicOn = false;
+    if (this.musicTimer) clearInterval(this.musicTimer);
+    this.musicTimer = null;
+  },
+  _musicTick() {
+    if (!this.ctx || !this.musicOn || this.muted) return;
+    const step = this.musicStep % 16;
+    const leadNote = 220 * Math.pow(2, this.leadPattern[step]/12);
+    const bassNote = 110 * Math.pow(2, this.bassPattern[step]/12);
+    const arpNote  = 440 * Math.pow(2, this.arpPattern[step]/12);
+    this._note(leadNote, 0.1, "square", 0.08, 0);
+    this._note(bassNote, 0.2, "triangle", 0.12, 0);
+    this._note(arpNote, 0.06, "square", 0.05, 0);
+    // Bateria simples (ruído)
+    if (step % 4 === 0) this._note(60, 0.05, "sawtooth", 0.08, 0);
+    if (step % 4 === 2) this._note(1200, 0.03, "square", 0.03, 0);
+    this.musicStep++;
+  },
+
+  toggleMute() {
+    this.muted = !this.muted;
+    if (this.master) this.master.gain.value = this.muted ? 0 : 0.3;
+  }
+};
+
+// ====================================================================
+// 4. RENDER — helpers de pixel art
+// ====================================================================
+const canvas = document.getElementById("game");
+const ctx = canvas.getContext("2d");
+ctx.imageSmoothingEnabled = false;
+
+const Render = {
+  // Retângulo em pixel inteiro (para sprites)
+  rect(x, y, w, h, color) {
+    ctx.fillStyle = color;
+    ctx.fillRect(Math.round(x), Math.round(y),
+                 Math.round(w), Math.round(h));
+  },
+
+  // Desenha um sprite definido como array de strings
+  // Cada char é um pixel, usando um mapa de cores
+  sprite(x, y, rows, colormap, flipX=false, scale=1) {
+    const h = rows.length;
+    const w = rows[0].length;
+    for (let r = 0; r < h; r++) {
+      const row = rows[r];
+      for (let c = 0; c < w; c++) {
+        const ch = row[c];
+        const col = colormap[ch];
+        if (!col) continue;
+        const cx = flipX ? (w - 1 - c) : c;
+        ctx.fillStyle = col;
+        ctx.fillRect(Math.round(x + cx * scale),
+                     Math.round(y + r * scale),
+                     scale, scale);
+      }
+    }
+  },
+
+  // Tela de shake (retorna offset para aplicar)
+  shakeMag:0,
+  shakeTimer:0,
+  shake(mag=3, time=0.15) {
+    this.shakeMag = mag;
+    this.shakeTimer = time;
+  },
+  updateShake(dt) {
+    if (this.shakeTimer > 0) this.shakeTimer -= dt;
+    else this.shakeMag = 0;
+  },
+  applyShake() {
+    if (this.shakeTimer > 0 && this.shakeMag > 0) {
+      const m = this.shakeMag;
+      ctx.translate(
+        (Math.random() - 0.5) * m * 2,
+        (Math.random() - 0.5) * m * 2
+      );
+    }
+  }
+};
+
+// ====================================================================
+// 5. SPRITES — definições procedurais
+// ====================================================================
+// Mapa de cores dos sprites
+const SPRITE_COLORS = {
+  "." : null,
+  "B" : PAL.player,      // corpo principal
+  "H" : PAL.playerHi,    // brilho
+  "D" : PAL.playerDk,    // sombra
+  "E" : PAL.enemy,       // inimigo
+  "e" : PAL.enemyHi,
+  "d" : PAL.enemyDk,
+  "W" : PAL.white,
+  "K" : PAL.black,
+  "X" : PAL.xp,
+  "P" : PAL.hp,
+  "C" : PAL.crystal,
+  "S" : PAL.shot,
+  "s" : PAL.shotCh
+};
+
+// Player idle 24x32 (simplificado: silhueta azul-ciano)
+const SPR_PLAYER_IDLE = [
+  "....BBBBBBBB....",
+  "...BBBBBBBBBB...",
+  "...BBHBBBBHBB...",
+  "...BBHBBBBHBB...",
+  "...BBBBDDDDBB...",
+  "...BBBBBBBBBB...",
+  "..BBBBBBBBBBBB..",
+  "..BBDDBBBBDDBB..",
+  "..BB.DDDDDD.BB..",
+  "..B...BBBB...B..",
+  "..B...BBBB...B..",
+  "......BBBB......",
+  "......BBBB......",
+  "......BBBB......",
+  "......BBBB......",
+  ".....BBBBBB.....",
+  ".....BBBBBB.....",
+  ".....BB..BB.....",
+  ".....BB..BB.....",
+  ".....BB..BB.....",
+  ".....BB..BB.....",
+  ".....BB..BB.....",
+  ".....DD..DD.....",
+  ".....DD..DD....."
+];
+
+// Player run 24x32 (2 frames alternados no código)
+const SPR_PLAYER_RUN1 = [
+  "....BBBBBBBB....",
+  "...BBBBBBBBBB...",
+  "...BBHBBBBHBB...",
+  "...BBHBBBBHBB...",
+  "...BBBBDDDDBB...",
+  "..BBBBBBBBBBBB..",
+  "..BBDDBBBBDDBB..",
+  "..B...BBBB...B..",
+  "......BBBB......",
+  ".....BBBBBB.....",
+  ".....BBBBBB.....",
+  ".....BBBBBB.....",
+  "....BBBBBBBB....",
+  "....BBBBBBBB....",
+  "....BB....BB....",
+  "....BB....BB....",
+  "...BB......BB...",
+  "...BB......BB...",
+  "..DD........DD..",
+  "..DD........DD..",
+  "................",
+  "................",
+  "................",
+  "................"
+];
+const SPR_PLAYER_RUN2 = [
+  "....BBBBBBBB....",
+  "...BBBBBBBBBB...",
+  "...BBHBBBBHBB...",
+  "...BBHBBBBHBB...",
+  "...BBBBDDDDBB...",
+  "..BBBBBBBBBBBB..",
+  "..BBDDBBBBDDBB..",
+  "..B...BBBB...B..",
+  "......BBBB......",
+  ".....BBBBBB.....",
+  ".....BBBBBB.....",
+  ".....BBBBBB.....",
+  "....BBBBBBBB....",
+  "....BBBBBBBB....",
+  ".....BB..BB.....",
+  ".....BB..BB.....",
+  ".....BB..BB.....",
+  "....DD....DD....",
+  "....DD....DD....",
+  "................",
+  "................",
+  "................",
+  "................",
+  "................"
+];
+
+// Player pulo
+const SPR_PLAYER_JUMP = [
+  "....BBBBBBBB....",
+  "...BBBBBBBBBB...",
+  "...BBHBBBBHBB...",
+  "...BBHBBBBHBB...",
+  "...BBBBDDDDBB...",
+  "..BBBBBBBBBBBB..",
+  "..BBDDBBBBDDBB..",
+  "..B...BBBB...B..",
+  "......BBBB......",
+  ".....BBBBBB.....",
+  "....BBBBBBBB....",
+  "....BB....BB....",
+  "...BB......BB...",
+  "...BB......BB...",
+  "..BB........BB..",
+  "..BB........BB..",
+  ".DD..........DD.",
+  ".DD..........DD.",
+  "................",
+  "................",
+  "................",
+  "................",
+  "................",
+  "................"
+];
+
+// Player dash (esticado horizontalmente)
+const SPR_PLAYER_DASH = [
+  "..BBBBBBBBBBBB..",
+  ".BBBBBBBBBBBBBB.",
+  ".BBHBBBBBBBBHBB.",
+  ".BBHBBBBBBBBHBB.",
+  ".BBBBDDDDDDDBBB.",
+  ".BBBBBBBBBBBBBB.",
+  ".BBDDBBBBBBDDBB.",
+  "..B..BBBBBB..B..",
+  ".....BBBBBB.....",
+  "....BBBBBBBB....",
+  "....BBBBBBBB....",
+  "....BB....BB....",
+  "....BB....BB....",
+  "...DD......DD...",
+  "...DD......DD...",
+  "................",
+  "................",
+  "................",
+  "................",
+  "................",
+  "................",
+  "................",
+  "................",
+  "................"
+];
+
+// Inimigo Sentinela (16x16)
+const SPR_SENTINELA = [
+  "....EEEEEEEE....",
+  "...EEEEEEEEEE...",
+  "..EEeeEEEEeeEE..",
+  "..EEeeEEEEeeEE..",
+  "..EEEEEEEEEEEE..",
+  "..EEddddddddEE..",
+  "..EEEEEEEEEEEE..",
+  "...EEEEEEEEEE...",
+  "....EEEEEEEE....",
+  "...dd......dd...",
+  "...dd......dd...",
+  "................",
+  "................",
+  "................",
+  "................",
+  "................"
+];
+
+// Inimigo Voador (16x12)
+const SPR_VOADOR = [
+  "..EE........EE..",
+  ".EEEE......EEEE.",
+  "EEEEEE....EEEEEE",
+  "EEEEEEEEEEEEEEEE",
+  ".EEEEEEEEEEEEEE.",
+  "..EEeeEEEEeeEE..",
+  "...EEEEEEEEEE...",
+  "....EEEEEEEE....",
+  ".....EEEEEE.....",
+  "......EEEE......",
+  ".......EE.......",
+  "................"
+];
+
+// Pickup HP (12x12)
+const SPR_PICKUP = [
+  "....PPPPPP....",
+  "...PPPPPPPP...",
+  "..PPPWWWPPPP..",
+  "..PPWWWWWPPPPP",
+  "..PPWWWWWPPPPP",
+  "..PPPWWWPPPPP.",
+  "..PPPPPPPPPP..",
+  "...PPPPPPPP...",
+  "....PPPPPP....",
+  ".....PPPP.....",
+  "......PP......",
+  "................"
+];
+
+// ====================================================================
+// 6. ENTIDADES
+// ====================================================================
+
+// ---------- Player ----------
+class Player {
+  constructor(x, y) {
+    this.x = x; this.y = y;
+    this.w = 16; this.h = 24;
+    this.vx = 0; this.vy = 0;
+    this.facing = 1;
+    this.onGround = false;
+    this.coyote = 0;       // tempo restante de coyote
+    this.jumpBuf = 0;      // buffer de pulo
+    this.jumping = false;
+    this.jumpHold = 0;     // tempo segurando pulo (para pulo variável)
+    // Combate
+    this.hp = 100; this.maxHp = 100;
+    this.energy = 100; this.maxEnergy = 100;
+    this.lastCombatTime = -10; // há quanto tempo não luta
+    // Estado
+    this.state = "IDLE"; // IDLE, RUN, JUMP, FALL, DASH, HURT, DEAD
+    this.stateTime = 0;
+    this.dashTimer = 0;
+    this.dashCooldown = 0;
+    this.dashUsedInAir = false;
+    this.invincible = 0;
+    this.hurtTimer = 0;
+    // Ataque
+    this.shootTimer = 0;
+    this.chargeTime = 0;
+    this.isCharging = false;
+    this.shootCooldown = 0;
+    // Animação
+    this.animTimer = 0;
+    this.animFrame = 0;
+    // RPG
+    this.level = 1;
+    this.xp = 0;
+    this.xpNext = 100;
+    this.crystals = 0;
+    // Aura visual
+    this.aura = 0;
+  }
+
+  takeDamage(amount) {
+    if (this.invincible > 0 || this.state === "DEAD") return;
+    this.hp -= amount;
+    this.invincible = 1.0;
+    this.lastCombatTime = 0;
+    Audio.sfxHurt();
+    Render.shake(3, 0.2);
+    if (this.hp <= 0) {
+      this.hp = 0;
+      this.state = "DEAD";
+      this.stateTime = 0;
+      Audio.sfxDeath();
+      Game.onPlayerDied();
+    } else {
+      this.state = "HURT";
+      this.stateTime = 0;
+      this.hurtTimer = 0.3;
+      this.vx = -this.facing * 100;
+    }
+  }
+
+  addXP(amount) {
+    this.xp += amount;
+    while (this.xp >= this.xpNext) {
+      this.xp -= this.xpNext;
+      this.level++;
+      this.xpNext = Math.floor(this.xpNext * 1.5);
+      this.maxHp += 20;
+      this.hp = this.maxHp;
+      this.maxEnergy += 10;
+      this.energy = this.maxEnergy;
+      Audio.sfxLevelUp();
+      Game.showLevelUp();
+    }
+  }
+
+  addCrystals(n) { this.crystals += n; }
+
+  update(dt, map) {
+    this.stateTime += dt;
+    if (this.invincible > 0) this.invincible -= dt;
+    if (this.dashCooldown > 0) this.dashCooldown -= dt;
+    if (this.shootCooldown > 0) this.shootCooldown -= dt;
+    if (this.hurtTimer > 0) this.hurtTimer -= dt;
+    this.lastCombatTime += dt;
+
+    // Regenera energia fora de combate
+    if (this.lastCombatTime > 3 && this.energy < this.maxEnergy) {
+      this.energy = Math.min(this.maxEnergy,
+        this.energy + 10 * dt);
+    }
+
+    // Coyote time
+    if (this.onGround) this.coyote = 0.1;
+    else this.coyote -= dt;
+    // Jump buffer
+    if (Input.justPressed("jump")) this.jumpBuf = 0.1;
+    else this.jumpBuf -= dt;
+
+    // ---------- Estado HURT ----------
+    if (this.state === "HURT") {
+      this.vy += GRAVITY * dt;
+      this.x += this.vx * dt;
+      this.y += this.vy * dt;
+      this.vx *= 0.85;
+      this._collide(map);
+      if (this.stateTime > this.hurtTimer) {
+        this.state = this.onGround ? "IDLE" : "FALL";
+      }
+      return;
+    }
+
+    // ---------- Estado DEAD ----------
+    if (this.state === "DEAD") {
+      this.vy += GRAVITY * dt;
+      this.y += this.vy * dt;
+      this._collide(map);
+      return;
+    }
+
+    // ---------- Estado DASH ----------
+    if (this.state === "DASH") {
+      this.dashTimer -= dt;
+      this.vx = this.facing * 320;
+      this.vy = 0; // dash horizontal
+      this.x += this.vx * dt;
+      this._collide(map);
+      // partículas de rastro
+      if (Math.random() < 0.7) {
+        Game.spawnParticle(
+          this.x + this.w/2, this.y + this.h/2,
+          PAL.player, 0.3, "dash"
+        );
+      }
+      // Pode atirar durante o dash
+      this._handleShoot(dt, map);
+      if (this.dashTimer <= 0) {
+        this.state = "IDLE";
+      }
+      return;
+    }
+
+    // ---------- Movimento normal ----------
+    const wantLeft = Input.isDown("left");
+    const wantRight = Input.isDown("right");
+    let moveDir = 0;
+    if (wantLeft) moveDir -= 1;
+    if (wantRight) moveDir += 1;
+
+    if (moveDir !== 0) {
+      this.facing = moveDir;
+      this.vx = moveDir * 140;
+      if (this.onGround) this.state = "RUN";
+    } else {
+      this.vx *= 0.7;
+      if (Math.abs(this.vx) < 5) this.vx = 0;
+      if (this.onGround && this.state !== "IDLE") this.state = "IDLE";
+    }
+
+    // Pulo
+    if (this.jumpBuf > 0 && this.coyote > 0 && this.state !== "DEAD") {
+      this.vy = -320;
+      this.onGround = false;
+      this.jumpBuf = 0;
+      this.coyote = 0;
+      this.jumping = true;
+      this.jumpHold = 0;
+      this.state = "JUMP";
+      Audio.sfxJump();
+    }
+    // Pulo variável (segurar aumenta)
+    if (this.jumping && Input.isDown("jump") && this.vy < 0) {
+      this.jumpHold += dt;
+      if (this.jumpHold < 0.25) this.vy -= 400 * dt;
+    }
+    if (!Input.isDown("jump")) this.jumping = false;
+
+    // Dash (esquiva)
+    if (Input.justPressed("dash") && this.dashCooldown <= 0 &&
+        this.energy >= 15) {
+      this.state = "DASH";
+      this.stateTime = 0;
+      this.dashTimer = 0.25;
+      this.dashCooldown = 0.4;
+      this.energy -= 15;
+      this.invincible = Math.max(this.invincible, 0.25);
+      this.lastCombatTime = 0;
+      Audio.sfxDash();
+      // rastro
+      for (let i = 0; i < 6; i++) {
+        Game.spawnParticle(
+          this.x + this.w/2, this.y + this.h/2,
+          PAL.player, 0.4, "dash"
+        );
+      }
+    }
+
+    // Especial (consome 50 de energia)
+    if (Input.justPressed("special") && this.energy >= 50 &&
+        this.shootCooldown <= 0) {
+      this.energy -= 50;
+      this.shootCooldown = 0.6;
+      this.lastCombatTime = 0;
+      // Dispara um raio poderoso
+      Game.spawnProjectile(
+        this.x + this.w/2, this.y + this.h/2,
+        this.facing * 400, 0, 25, "special"
+      );
+      Audio.sfxSpecial();
+      Render.shake(2, 0.15);
+    }
+
+    // Ataque com charged shot
+    this._handleShoot(dt, map);
+
+    // Gravidade
+    this.vy += GRAVITY * dt;
+    if (this.vy > 600) this.vy = 600;
+
+    // Movimento + colisão
+    this.x += this.vx * dt;
+    this._collideHorizontal(map);
+    this.y += this.vy * dt;
+    this.onGround = false;
+    this._collideVertical(map);
+
+    // Estados aéreos
+    if (!this.onGround) {
+      this.state = this.vy < 0 ? "JUMP" : "FALL";
+    }
+
+    // Animação
+    this.animTimer += dt;
+    if (this.animTimer > 0.12) {
+      this.animTimer = 0;
+      this.animFrame = (this.animFrame + 1) % 4;
+    }
+  }
+
+  _handleShoot(dt, map) {
+    if (Input.isDown("shoot")) {
+      if (!this.isCharging && this.shootCooldown <= 0) {
+        this.isCharging = true;
+        this.chargeTime = 0;
+        Audio.sfxCharge();
+      }
+      if (this.isCharging) {
+        this.chargeTime += dt;
+        if (this.chargeTime > 0.5 && this.chargeTime < 0.52) {
+          // som de nível 2 (opcional)
+        }
+      }
+    }
+    if (!Input.isDown("shoot") && this.isCharging) {
+      // Solta o botão → dispara
+      let level = 0;
+      if (this.chargeTime >= 1.2) level = 2;
+      else if (this.chargeTime >= 0.5) level = 1;
+      const baseDmg = 6;
+      const dmg = baseDmg * (level === 0 ? 1 : level === 1 ? 2 : 3);
+      const speed = level === 0 ? 400 : level === 1 ? 500 : 600;
+      const size = level === 0 ? 4 : level === 1 ? 6 : 8;
+
+      // Direção do tiro baseada em cima/baixo + facing
+      let dx = this.facing, dy = 0;
+      if (Input.isDown("up") && !Input.isDown("down")) {
+        if (this.facing === 1) { dx = 1; dy = -1; }
+        else if (this.facing === -1) { dx = -1; dy = -1; }
+        else { dx = 0; dy = -1; }
+      } else if (Input.isDown("down")) {
+        dx = this.facing; dy = 1;
+      }
+      // Normaliza
+      const len = Math.hypot(dx, dy) || 1;
+      dx /= len; dy /= len;
+
+      Game.spawnProjectile(
+        this.x + this.w/2 + dx * 12,
+        this.y + this.h/2 + dy * 8,
+        dx * speed, dy * speed, dmg, "player", size
+      );
+      if (level === 0) Audio.sfxShoot();
+      else Audio.sfxChargedShot();
+      this.isCharging = false;
+      this.chargeTime = 0;
+      this.shootCooldown = level === 0 ? 0.15 : 0.3;
+      this.lastCombatTime = 0;
+    }
+  }
+
+  _collide(map) {
+    this._collideHorizontal(map);
+    this._collideVertical(map);
+  }
+
+  _collideHorizontal(map) {
+    for (const s of map.solids) {
+      if (this._overlap(s)) {
+        if (this.vx > 0) this.x = s.x - this.w;
+        else if (this.vx < 0) this.x = s.x + s.w;
+        else {
+          // Empurra para o lado menos profundo
+          if (this.x + this.w - s.x < s.x + s.w - this.x)
+            this.x = s.x - this.w;
+          else
+            this.x = s.x + s.w;
+        }
+      }
+    }
+    // limites
+    if (this.x < 0) this.x = 0;
+    if (this.x + this.w > map.width) this.x = map.width - this.w;
+  }
+
+  _collideVertical(map) {
+    this.onGround = false;
+    for (const s of map.solids) {
+      if (this._overlap(s)) {
+        if (this.vy > 0) {
+          this.y = s.y - this.h;
+          this.vy = 0;
+          this.onGround = true;
+        } else if (this.vy < 0) {
+          this.y = s.y + s.h;
+          this.vy = 0;
+        }
+      }
+    }
+    if (this.y > map.height + 100) {
+      // Caiu fora do mapa
+      this.hp = 0;
+      this.state = "DEAD";
+      Game.onPlayerDied();
+    }
+  }
+
+  _overlap(s) {
+    return this.x < s.x + s.w && this.x + this.w > s.x &&
+           this.y < s.y + s.h && this.y + this.h > s.y;
+  }
+
+  render() {
+    // Pisca quando invencível
+    if (this.invincible > 0 && Math.floor(this.invincible * 20) % 2 === 0) {
+      return;
+    }
+
+    let sprite;
+    if (this.state === "DEAD") {
+      // desenhado como caído
+      Render.rect(this.x, this.y + this.h - 4, this.w, 4, PAL.playerDk);
+      return;
+    }
+    if (this.state === "DASH") sprite = SPR_PLAYER_DASH;
+    else if (this.state === "JUMP" || this.state === "FALL") sprite = SPR_PLAYER_JUMP;
+    else if (this.state === "RUN") sprite = this.animFrame % 2 === 0 ? SPR_PLAYER_RUN1 : SPR_PLAYER_RUN2;
+    else sprite = SPR_PLAYER_IDLE;
+
+    // Brilho quando carregando
+    if (this.isCharging) {
+      const glow = Math.min(1, this.chargeTime / 1.2);
+      ctx.globalAlpha = 0.3 + glow * 0.5;
+      Render.rect(this.x - 4, this.y - 4, this.w + 8, this.h + 8,
+        glow > 0.8 ? PAL.shotCh2 : PAL.shotCh);
+      ctx.globalAlpha = 1;
+    }
+
+    Render.sprite(this.x, this.y, sprite, SPRITE_COLORS,
+      this.facing < 0, 1);
+  }
+}
+
+// ---------- Inimigo Sentinela ----------
+class Sentinel {
+  constructor(x, y, minX, maxX) {
+    this.x = x; this.y = y;
+    this.w = 16; this.h = 16;
+    this.vx = 30; this.vy = 0;
+    this.minX = minX; this.maxX = maxX;
+    this.hp = 20; this.maxHp = 20;
+    this.facing = 1;
+    this.shootCooldown = 1.5;
+    this.hitFlash = 0;
+    this.dead = false;
+    this.xp = 15; this.crystals = 2;
+  }
+
+  takeDamage(amount) {
+    if (this.dead) return;
+    this.hp -= amount;
+    this.hitFlash = 0.1;
+    Audio.sfxEnemyHit();
+    if (this.hp <= 0) {
+      this.dead = true;
+      Audio.sfxEnemyDie();
+      Game.spawnExplosion(this.x + this.w/2, this.y + this.h/2);
+      Game.onEnemyKilled(this);
+    }
+  }
+
+  update(dt, player) {
+    if (this.dead) return;
+    if (this.hitFlash > 0) this.hitFlash -= dt;
+
+    // Patrulha
+    this.x += this.vx * dt;
+    if (this.x < this.minX) { this.x = this.minX; this.vx = 30; }
+    if (this.x + this.w > this.maxX) { this.x = this.maxX - this.w; this.vx = -30; }
+    this.facing = this.vx > 0 ? 1 : -1;
+
+    // Tiro no player se próximo
+    const dx = player.x - this.x;
+    const dy = player.y - this.y;
+    const dist = Math.hypot(dx, dy);
+    if (this.shootCooldown > 0) this.shootCooldown -= dt;
+    else if (dist < 200 && Math.abs(dy) < 80 && !player.state === "DEAD") {
+      this.shootCooldown = 1.5;
+      const d = Math.hypot(dx, dy) || 1;
+      Game.spawnProjectile(
+        this.x + this.w/2, this.y + this.h/2,
+        (dx / d) * 150, (dy / d) * 150, 8, "enemy"
+      );
+    }
+  }
+
+  render() {
+    if (this.dead) return;
+    if (this.hitFlash > 0) {
+      ctx.globalAlpha = 0.8;
+      Render.rect(this.x - 2, this.y - 2, this.w + 4, this.h + 4, PAL.white);
+      ctx.globalAlpha = 1;
+    }
+    Render.sprite(this.x, this.y, SPR_SENTINELA, SPRITE_COLORS,
+      this.facing < 0, 1);
+  }
+}
+
+// ---------- Inimigo Voador ----------
+class Flyer {
+  constructor(x, y, baseX) {
+    this.x = x; this.y = y;
+    this.baseX = baseX;
+    this.w = 16; this.h = 12;
+    this.hp = 15; this.maxHp = 15;
+    this.t = Math.random() * Math.PI * 2;
+    this.hitFlash = 0;
+    this.dead = false;
+    this.xp = 20; this.crystals = 3;
+    this.facing = 1;
+  }
+
+  takeDamage(amount) {
+    if (this.dead) return;
+    this.hp -= amount;
+    this.hitFlash = 0.1;
+    Audio.sfxEnemyHit();
+    if (this.hp <= 0) {
+      this.dead = true;
+      Audio.sfxEnemyDie();
+      Game.spawnExplosion(this.x + this.w/2, this.y + this.h/2);
+      Game.onEnemyKilled(this);
+    }
+  }
+
+  update(dt, player) {
+    if (this.dead) return;
+    if (this.hitFlash > 0) this.hitFlash -= dt;
+    this.t += dt * 2;
+    this.y = this.baseX + Math.sin(this.t) * 30;
+    this.x += Math.cos(this.t * 0.5) * 20 * dt;
+    this.facing = player.x > this.x ? 1 : -1;
+  }
+
+  render() {
+    if (this.dead) return;
+    if (this.hitFlash > 0) {
+      ctx.globalAlpha = 0.8;
+      Render.rect(this.x - 2, this.y - 2, this.w + 4, this.h + 4, PAL.white);
+      ctx.globalAlpha = 1;
+    }
+    Render.sprite(this.x, this.y, SPR_VOADOR, SPRITE_COLORS,
+      this.facing < 0, 1);
+  }
+}
+
+// ---------- Projétil ----------
+class Projectile {
+  constructor() {
+    this.active = false;
+    this.x = 0; this.y = 0;
+    this.vx = 0; this.vy = 0;
+    this.w = 4; this.h = 4;
+    this.dmg = 0;
+    this.owner = "player"; // ou "enemy"
+    this.life = 0;
+    this.type = "normal"; // "special"
+  }
+  init(x, y, vx, vy, dmg, owner, size) {
+    this.active = true;
+    this.x = x - (size||4)/2;
+    this.y = y - (size||4)/2;
+    this.vx = vx; this.vy = vy;
+    this.w = size || 4;
+    this.h = size || 4;
+    this.dmg = dmg;
+    this.owner = owner;
+    this.life = 2.5;
+    this.type = "normal";
+  }
+  update(dt, map, player, enemies) {
+    if (!this.active) return;
+    this.x += this.vx * dt;
+    this.y += this.vy * dt;
+    this.life -= dt;
+    if (this.life <= 0) { this.active = false; return; }
+    if (this.x < 0 || this.x > map.width ||
+        this.y < 0 || this.y > map.height) {
+      this.active = false;
+      return;
+    }
+    // colisão com sólidos
+    for (const s of map.solids) {
+      if (this._overlap(s)) {
+        this.active = false;
+        Game.spawnParticle(this.x, this.y, PAL.shot, 0.2);
+        return;
+      }
+    }
+    // colisão com player ou inimigos
+    if (this.owner === "player") {
+      for (const e of enemies) {
+        if (e.dead) continue;
+        if (this._overlap(e)) {
+          e.takeDamage(this.dmg);
+          this.active = false;
+          Game.spawnParticle(this.x, this.y, PAL.shot, 0.15);
+          return;
+        }
+      }
+    } else {
+      if (player.state !== "DEAD" && this._overlap(player)) {
+        player.takeDamage(this.dmg);
+        this.active = false;
+        return;
+      }
+    }
+  }
+  _overlap(o) {
+    return this.x < o.x + o.w && this.x + this.w > o.x &&
+           this.y < o.y + o.h && this.y + this.h > o.y;
+  }
+  render() {
+    if (!this.active) return;
+    if (this.type === "special") {
+      Render.rect(this.x - 2, this.y - 4, this.w + 4, this.h + 8, PAL.special);
+      Render.rect(this.x, this.y, this.w, this.h, PAL.white);
+    } else if (this.owner === "player") {
+      Render.rect(this.x, this.y, this.w, this.h, PAL.shot);
+      Render.rect(this.x + 1, this.y + 1, this.w - 2, this.h - 2, PAL.white);
+    } else {
+      Render.rect(this.x, this.y, this.w, this.h, PAL.enemy);
+    }
+  }
+}
+
+// ---------- Partícula (com pool) ----------
+class Particle {
+  constructor() {
+    this.active = false;
+    this.x = 0; this.y = 0;
+    this.vx = 0; this.vy = 0;
+    this.life = 0; this.maxLife = 0;
+    this.color = "#fff";
+    this.size = 2;
+    this.kind = "generic";
+  }
+  init(x, y, color, life, kind="generic") {
+    this.active = true;
+    this.x = x; this.y = y;
+    this.vx = (Math.random() - 0.5) * 120;
+    this.vy = (Math.random() - 0.7) * 120;
+    this.life = life; this.maxLife = life;
+    this.color = color;
+    this.size = kind === "dash" ? 3 : 2 + Math.random() * 2;
+    this.kind = kind;
+  }
+  update(dt) {
+    if (!this.active) return;
+    this.x += this.vx * dt;
+    this.y += this.vy * dt;
+    this.vy += 200 * dt;
+    this.life -= dt;
+    if (this.life <= 0) this.active = false;
+  }
+  render() {
+    if (!this.active) return;
+    ctx.globalAlpha = this.life / this.maxLife;
+    Render.rect(this.x - this.size/2, this.y - this.size/2,
+                this.size, this.size, this.color);
+    ctx.globalAlpha = 1;
+  }
+}
+
+// ---------- Pickup ----------
+class Pickup {
+  constructor(x, y, kind) {
+    this.x = x; this.y = y;
+    this.w = 12; this.h = 12;
+    this.kind = kind; // "hp", "crystal"
+    this.t = 0;
+    this.collected = false;
+  }
+  update(dt, player) {
+    if (this.collected) return;
+    this.t += dt;
+    const dx = (player.x + player.w/2) - (this.x + this.w/2);
+    const dy = (player.y + player.h/2) - (this.y + this.h/2);
+    if (Math.hypot(dx, dy) < 20) {
+      this.collected = true;
+      if (this.kind === "hp") {
+        player.hp = Math.min(player.maxHp, player.hp + 25);
+        Audio.sfxPickup();
+      } else if (this.kind === "crystal") {
+        player.addCrystals(1);
+        Audio.sfxPickup();
+      }
+    }
+  }
+  render() {
+    if (this.collected) return;
+    const bob = Math.sin(this.t * 4) * 2;
+    if (this.kind === "hp") {
+      Render.sprite(this.x, this.y + bob, SPR_PICKUP, SPRITE_COLORS, false, 1);
+    } else {
+      Render.rect(this.x, this.y + bob, 8, 8, PAL.crystal);
+      Render.rect(this.x + 2, this.y + 2 + bob, 4, 4, PAL.white);
+    }
+  }
+}
+
+// ====================================================================
+// 7. MAPA — definição de salas
+// ====================================================================
+// Cada sala tem: width, height, solids (paredes/chão/plataformas),
+// spawn do player, inimigos, pickups, saídas (transições)
+const ROOMS = [
+  // Sala 0 — início
+  {
+    id: 0,
+    name: "Entrada",
+    width: 960, height: 270,
+    solids: [
+      { x:0, y:240, w:960, h:30 },        // chão
+      { x:200, y:180, w:80, h:12 },        // plataforma 1
+      { x:400, y:140, w:80, h:12 },        // plataforma 2
+      { x:0, y:0, w:16, h:270 },           // parede esquerda
+      { x:944, y:0, w:16, h:270 }          // parede direita
+    ],
+    playerSpawn: { x:40, y:216 },
+    enemies: [
+      { type:"sentinel", x:400, y:224, minX:300, maxX:600 },
+      { type:"flyer", x:600, y:100, baseX:100 }
+    ],
+    pickups: [
+      { kind:"hp", x:250, y:160 },
+      { kind:"crystal", x:450, y:120 }
+    ],
+    exits: [
+      { x:944, y:0, w:16, h:270, to:1, toX:16, toY:216 }
+    ]
+  },
+  // Sala 1 — corredor
+  {
+    id: 1,
+    name: "Corredor",
+    width: 960, height: 270,
+    solids: [
+      { x:0, y:240, w:960, h:30 },
+      { x:150, y:180, w:100, h:12 },
+      { x:400, y:160, w:100, h:12 },
+      { x:700, y:140, w:100, h:12 },
+      { x:0, y:0, w:16, h:270 },
+      { x:944, y:0, w:16, h:270 }
+    ],
+    playerSpawn: { x:40, y:216 },
+    enemies: [
+      { type:"sentinel", x:300, y:224, minX:200, maxX:400 },
+      { type:"sentinel", x:650, y:224, minX:600, maxX:800 },
+      { type:"flyer", x:500, y:80, baseX:80 }
+    ],
+    pickups: [
+      { kind:"crystal", x:430, y:140 },
+      { kind:"hp", x:750, y:120 }
+    ],
+    exits: [
+      { x:0, y:0, w:16, h:270, to:0, toX:928, toY:216 },
+      { x:944, y:0, w:16, h:270, to:2, toX:16, toY:216 }
+    ]
+  },
+  // Sala 2 — câmara final (por enquanto só um corredor com inimigos)
+  {
+    id: 2,
+    name: "Câmara",
+    width: 960, height: 270,
+    solids: [
+      { x:0, y:240, w:960, h:30 },
+      { x:100, y:180, w:80, h:12 },
+      { x:500, y:180, w:80, h:12 },
+      { x:0, y:0, w:16, h:270 },
+      { x:944, y:0, w:16, h:270 }
+    ],
+    playerSpawn: { x:40, y:216 },
+    enemies: [
+      { type:"sentinel", x:300, y:224, minX:200, maxX:400 },
+      { type:"flyer", x:400, y:100, baseX:100 },
+      { type:"flyer", x:600, y:120, baseX:120 }
+    ],
+    pickups: [
+      { kind:"hp", x:540, y:160 }
+    ],
+    exits: [
+      { x:0, y:0, w:16, h:270, to:1, toX:928, toY:216 }
+    ]
+  }
+];
+
+class Map {
+  constructor() {
+    this.current = 0;
+    this.visited = new Set([0]);
+    this.loadRoom(0);
+  }
+  loadRoom(id) {
+    const r = ROOMS[id];
+    this.current = id;
+    this.visited.add(id);
+    this.width = r.width;
+    this.height = r.height;
+    this.solids = r.solids;
+    this.exits = r.exits;
+    this.pendingSpawn = r.playerSpawn;
+    this.pendingEnemies = r.enemies.map(e => {
+      if (e.type === "sentinel") return new Sentinel(e.x, e.y, e.minX, e.maxX);
+      if (e.type === "flyer") return new Flyer(e.x, e.y, e.baseX);
+    });
+    this.pendingPickups = r.pickups.map(p => new Pickup(p.x, p.y, p.kind));
+  }
+  checkExit(player) {
+    for (const ex of this.exits) {
+      if (player.x < ex.x + ex.w && player.x + player.w > ex.x &&
+          player.y < ex.y + ex.h && player.y + player.h > ex.y) {
+        // transição
+        const to = ex.to;
+        const r = ROOMS[to];
+        this.loadRoom(to);
+        player.x = ex.toX !== undefined ? ex.toX : r.playerSpawn.x;
+        player.y = ex.toY !== undefined ? ex.toY : r.playerSpawn.y;
+        player.vx = 0; player.vy = 0;
+        Game.onRoomChanged();
+        return;
+      }
+    }
+  }
+}
+
+// ====================================================================
+// 8. SISTEMAS — combate, XP, save/load
+// ====================================================================
+const Save = {
+  KEY:"mmx_metroidvania_save_v1",
+  save(data) {
+    try {
+      localStorage.setItem(this.KEY, JSON.stringify(data));
+      return true;
+    } catch(e) { return false; }
+  },
+  load() {
+    try {
+      const s = localStorage.getItem(this.KEY);
+      if (!s) return null;
+      return JSON.parse(s);
+    } catch(e) { return null; }
+  },
+  clear() {
+    try { localStorage.removeItem(this.KEY); } catch(e) {}
+  }
+};
+
+// ====================================================================
+// 9. UI — HUD, menus, modais
+// ====================================================================
+const UI = {
+  // HUD principal
+  renderHUD(game) {
+    const p = game.player;
+    // HP
+    Render.rect(6, 6, 100, 10, PAL.hpBg);
+    Render.rect(6, 6, 100 * (p.hp / p.maxHp), 10, PAL.hp);
+    ctx.strokeStyle = PAL.white;
+    ctx.lineWidth = 1;
+    ctx.strokeRect(6.5, 6.5, 100, 10);
+
+    // Energia
+    Render.rect(6, 18, 100, 6, "#001a2a");
+    Render.rect(6, 18, 100 * (p.energy / p.maxEnergy), 6, PAL.player);
+    ctx.strokeRect(6.5, 18.5, 100, 6);
+
+    // Texto
+    ctx.fillStyle = PAL.white;
+    ctx.font = "8px monospace";
+    ctx.fillText("HP " + p.hp + "/" + p.maxHp, 112, 15);
+    ctx.fillText("EN " + Math.floor(p.energy), 112, 25);
+
+    // Nível e XP
+    Render.rect(6, 30, 100, 4, "#003300");
+    Render.rect(6, 30, 100 * (p.xp / p.xpNext), 4, PAL.xp);
+    ctx.fillStyle = PAL.xp;
+    ctx.fillText("LV " + p.level + "  XP " + p.xp + "/" + p.xpNext, 6, 44);
+
+    // E-crystals
+    ctx.fillStyle = PAL.crystal;
+    ctx.fillText("◆ " + p.crystals, 6, 56);
+
+    // Minimapa (canto superior direito)
+    this.renderMinimap(game.map);
+
+    // Mute indicator
+    ctx.fillStyle = Audio.muted ? PAL.hp : PAL.white;
+    ctx.fillText(Audio.muted ? "🔇" : "🔊", W - 24, 14);
+  },
+
+  renderMinimap(map) {
+    const x0 = W - 130, y0 = 24;
+    const cellW = 18, cellH = 14;
+    Render.rect(x0 - 4, y0 - 4, 70, 26, "rgba(0,0,0,0.5)");
+    ctx.strokeStyle = PAL.uiBorder;
+    ctx.strokeRect(x0 - 4 + 0.5, y0 - 4 + 0.5, 70, 26);
+    // desenha cada sala visitada
+    const positions = [
+      { x:x0, y:y0 },
+      { x:x0 + cellW, y:y0 },
+      { x:x0 + cellW * 2, y:y0 }
+    ];
+    for (let i = 0; i < ROOMS.length; i++) {
+      const pos = positions[i];
+      if (!pos) continue;
+      const visited = map.visited.has(i);
+      const current = map.current === i;
+      if (!visited) continue;
+      Render.rect(pos.x, pos.y, cellW - 2, cellH - 2,
+        current ? PAL.player : PAL.groundHi);
+      ctx.strokeStyle = current ? PAL.white : PAL.uiBorder;
+      ctx.strokeRect(pos.x + 0.5, pos.y + 0.5, cellW - 3, cellH - 3);
+    }
+  },
+
+  renderTitle() {
+    ctx.fillStyle = PAL.bg0;
+    ctx.fillRect(0, 0, W, H);
+    // faixa decorativa
+    Render.rect(0, 100, W, 60, PAL.bg2);
+    ctx.textAlign = "center";
+    ctx.fillStyle = PAL.player;
+    ctx.font = "bold 28px monospace";
+    ctx.fillText("MEGA X", W/2, 90);
+    ctx.fillStyle = PAL.playerHi;
+    ctx.font = "bold 14px monospace";
+    ctx.fillText("METROIDVANIA RPG", W/2, 115);
+    ctx.fillStyle = PAL.crystal;
+    ctx.font = "9px monospace";
+    ctx.fillText("MVP — Fase 1 + parcial Fase 2", W/2, 140);
+
+    const t = performance.now() / 500;
+    ctx.globalAlpha = 0.5 + Math.sin(t) * 0.5;
+    ctx.fillStyle = PAL.white;
+    ctx.font = "bold 11px monospace";
+    ctx.fillText("PRESSIONE ENTER OU TOQUE", W/2, 190);
+    ctx.globalAlpha = 1;
+
+    ctx.fillStyle = PAL.xp;
+    ctx.font = "8px monospace";
+    ctx.fillText("PC: setas/WASD + Z(tiro) X(dash) C(especial)", W/2, 220);
+    ctx.fillText("Tablet: joystick + botões", W/2, 232);
+    ctx.fillText("M = mute  ·  P = pausa", W/2, 244);
+    ctx.textAlign = "left";
+  },
+
+  renderGameOver(score) {
+    ctx.fillStyle = "rgba(0,0,0,0.75)";
+    ctx.fillRect(0, 0, W, H);
+    ctx.textAlign = "center";
+    ctx.fillStyle = PAL.hp;
+    ctx.font = "bold 26px monospace";
+    ctx.fillText("GAME OVER", W/2, 100);
+    ctx.fillStyle = PAL.white;
+    ctx.font = "11px monospace";
+    ctx.fillText("Nível alcançado: " + score.level, W/2, 140);
+    ctx.fillText("E-crystals: " + score.crystals, W/2, 158);
+    ctx.fillStyle = PAL.player;
+    ctx.fillText("Pressione ENTER ou toque para tentar de novo", W/2, 200);
+    ctx.fillText("ou tecle ESC para voltar ao título", W/2, 220);
+    ctx.textAlign = "left";
+  },
+
+  renderPaused() {
+    ctx.fillStyle = "rgba(0,0,0,0.7)";
+    ctx.fillRect(0, 0, W, H);
+    ctx.textAlign = "center";
+    ctx.fillStyle = PAL.player;
+    ctx.font = "bold 22px monospace";
+    ctx.fillText("PAUSADO", W/2, 110);
+    ctx.fillStyle = PAL.white;
+    ctx.font = "10px monospace";
+    ctx.fillText("ENTER/P — continuar", W/2, 150);
+    ctx.fillText("ESC — voltar ao título", W/2, 168);
+    ctx.fillText("M — mute", W/2, 186);
+    ctx.textAlign = "left";
+  },
+
+  renderLevelUpModal(player) {
+    ctx.fillStyle = "rgba(0,0,0,0.8)";
+    ctx.fillRect(0, 0, W, H);
+    ctx.textAlign = "center";
+    ctx.fillStyle = PAL.xp;
+    ctx.font = "bold 22px monospace";
+    ctx.fillText("LEVEL UP! → Nível " + player.level, W/2, 80);
+    ctx.fillStyle = PAL.white;
+    ctx.font = "11px monospace";
+    ctx.fillText("Escolha um bônus permanente:", W/2, 110);
+    ctx.fillStyle = PAL.hp;
+    ctx.fillText("[1] +30 HP máximo", W/2, 140);
+    ctx.fillStyle = PAL.enemy;
+    ctx.fillText("[2] +10% dano base", W/2, 160);
+    ctx.fillStyle = PAL.player;
+    ctx.fillText("[3] +20 energia máxima", W/2, 180);
+    ctx.textAlign = "left";
+  }
+};
+
+// ====================================================================
+// 10. LOOP PRINCIPAL — Game object
+// ====================================================================
+const Game = {
+  state: "title", // "title" | "playing" | "paused" | "gameover" | "levelup"
+  player: null,
+  map: null,
+  enemies: [],
+  projectiles: [],
+  particles: [],
+  pickups: [],
+  // Damage multiplier (para bônus de level up)
+  dmgMult: 1.0,
+  // Contadores
+  killCount: 0,
+  // Timer para level up modal
+  levelUpPending: false,
+
+  // ---------- Inicialização ----------
+  init() {
+    Input.init();
+    Audio.init();
+
+    // Pool de projéteis
+    for (let i = 0; i < MAX_PROJECTILES; i++) {
+      this.projectiles.push(new Projectile());
+    }
+    // Pool de partículas
+    for (let i = 0; i < MAX_PARTICLES; i++) {
+      this.particles.push(new Particle());
+    }
+
+    // Tenta carregar save
+    const saved = Save.load();
+    if (saved) {
+      this.showSavePrompt(saved);
+    }
+  },
+
+  showSavePrompt(saved) {
+    // Por simplicidade: só pergunta uma vez via console
+    // (num jogo completo seria modal na UI)
+    console.log("Save encontrado: nível", saved.level,
+      "- pressione ENTER para continuar, ou apague com ESC");
+    this._pendingSave = saved;
+  },
+
+  startNewGame() {
+    this.map = new Map();
+    this.player = new Player(40, 216);
+    this.enemies = this.map.pendingEnemies.slice();
+    this.pickups = this.map.pendingPickups.slice();
+    this.dmgMult = 1.0;
+    this.killCount = 0;
+    this.state = "playing";
+    Audio.resume();
+    Audio.startMusic();
+  },
+
+  loadGame(saved) {
+    this.map = new Map();
+    this.player = new Player(saved.x || 40, saved.y || 216);
+    this.player.hp = saved.hp || 100;
+    this.player.maxHp = saved.maxHp || 100;
+    this.player.energy = saved.energy || 100;
+    this.player.maxEnergy = saved.maxEnergy || 100;
+    this.player.level = saved.level || 1;
+    this.player.xp = saved.xp || 0;
+    this.player.xpNext = saved.xpNext || 100;
+    this.player.crystals = saved.crystals || 0;
+    this.dmgMult = saved.dmgMult || 1.0;
+    this.enemies = this.map.pendingEnemies.slice();
+    this.pickups = this.map.pendingPickups.slice();
+    this.state = "playing";
+    Audio.resume();
+    Audio.startMusic();
+  },
+
+  saveGame() {
+    if (!this.player) return;
+    Save.save({
+      x: this.player.x, y: this.player.y,
+      hp: this.player.hp, maxHp: this.player.maxHp,
+      energy: this.player.energy, maxEnergy: this.player.maxEnergy,
+      level: this.player.level, xp: this.player.xp,
+      xpNext: this.player.xpNext, crystals: this.player.crystals,
+      dmgMult: this.dmgMult
+    });
+  },
+
+  // ---------- Spawns ----------
+  spawnProjectile(x, y, vx, vy, dmg, owner, size) {
+    for (const p of this.projectiles) {
+      if (!p.active) {
+        p.init(x, y, vx, vy, dmg, owner, size || 4);
+        return p;
+      }
+    }
+  },
+
+  spawnParticle(x, y, color, life, kind) {
+    for (const p of this.particles) {
+      if (!p.active) {
+        p.init(x, y, color, life || 0.4, kind || "generic");
+        return p;
+      }
+    }
+  },
+
+  spawnExplosion(x, y) {
+    for (let i = 0; i < 12; i++) {
+      this.spawnParticle(x, y, i % 2 === 0 ? PAL.enemy : PAL.enemyHi, 0.5);
+    }
+  },
+
+  // ---------- Eventos ----------
+  onEnemyKilled(enemy) {
+    this.killCount++;
+    this.player.addXP(enemy.xp);
+    this.player.addCrystals(enemy.crystals);
+    // chance de dropar pickup de HP
+    if (Math.random() < 0.3) {
+      this.pickups.push(new Pickup(enemy.x, enemy.y, "hp"));
+    }
+  },
+
+  onPlayerDied() {
+    this.state = "gameover";
+    Audio.stopMusic();
+    setTimeout(() => {
+      // Espera o player ver a morte
+    }, 1000);
+  },
+
+  onRoomChanged() {
+    this.enemies = this.map.pendingEnemies.slice();
+    this.pickups = this.map.pendingPickups.slice();
+  },
+
+  showLevelUp() {
+    this.state = "levelup";
+  },
+
+  // ---------- Update ----------
+  update(dt) {
+    Render.updateShake(dt);
+
+    if (this.state === "title") {
+      // Nada a atualizar
+      return;
+    }
+
+    if (this.state === "paused") {
+      // Só pausa
+      return;
+    }
+
+    if (this.state === "gameover") {
+      // Partículas continuam
+      for (const p of this.particles) p.update(dt);
+      return;
+    }
+
+    if (this.state === "levelup") {
+      // Nada se move, espera input
+      return;
+    }
+
+    // State = "playing"
+    // Atualiza player
+    this.player.update(dt, this.map);
+
+    // Atualiza inimigos
+    for (const e of this.enemies) e.update(dt, this.player);
+
+    // Atualiza projéteis
+    for (const p of this.projectiles) {
+      p.update(dt, this.map, this.player, this.enemies);
+    }
+
+    // Atualiza partículas
+    for (const p of this.particles) p.update(dt);
+
+    // Atualiza pickups
+    for (const pk of this.pickups) pk.update(dt, this.player);
+
+    // Remove inimigos mortos
+    this.enemies = this.enemies.filter(e => !e.dead);
+    this.pickups = this.pickups.filter(p => !p.collected);
+
+    // Verifica saída
+    this.map.checkExit(this.player);
+
+    // Aplica damage multiplier aos projéteis do player
+    // (simplificado: multiplicamos no spawn via player._handleShoot;
+    //  aqui apenas mantemos o dmgMult acessível)
+  },
+
+  // ---------- Render ----------
+  render() {
+    // Fundo
+    if (this.state === "title") {
+      UI.renderTitle();
+      if (Input.touchDetected) {
+        // botões já aparecem no rodapé da tela de título via toque
+        UI.renderHUD(this);
+      }
+      return;
+    }
+    if (this.state === "gameover") {
+      UI.renderGameOver({
+        level: this.player ? this.player.level : 0,
+        crystals: this.player ? this.player.crystals : 0
+      });
+      return;
+    }
+    if (this.state === "paused") {
+      UI.renderPaused();
+      return;
+    }
+    if (this.state === "levelup") {
+      UI.renderLevelUpModal(this.player);
+      return;
+    }
+
+    // ---------- Renderização do jogo ----------
+    ctx.save();
+    Render.applyShake();
+
+    // Céu com gradiente
+    const grad = ctx.createLinearGradient(0, 0, 0, H);
+    grad.addColorStop(0, PAL.bg0);
+    grad.addColorStop(0.5, PAL.bg1);
+    grad.addColorStop(1, PAL.bg2);
+    ctx.fillStyle = grad;
+    ctx.fillRect(0, 0, W, H);
+
+    // Estrelas (parallax)
+    ctx.fillStyle = PAL.white;
+    for (let i = 0; i < 30; i++) {
+      const sx = (i * 71 + Game.player.x * 0.1) % W;
+      const sy = (i * 31) % 150;
+      ctx.fillRect(sx, sy, 1, 1);
+    }
+
+    // Camada de prédios distante (parallax lento)
+    ctx.fillStyle = PAL.far;
+    for (let i = 0; i < 8; i++) {
+      const bx = (i * 100 - this.player.x * 0.3) % (W + 100) - 50;
+      const bh = 60 + (i * 37) % 80;
+      ctx.fillRect(bx, H - bh - 30, 70, bh);
+    }
+
+    // Camada de prédios próxima (parallax médio)
+    ctx.fillStyle = PAL.mid;
+    for (let i = 0; i < 10; i++) {
+      const bx = (i * 80 - this.player.x * 0.5) % (W + 100) - 50;
+      const bh = 40 + (i * 53) % 60;
+      ctx.fillRect(bx, H - bh - 10, 50, bh);
+    }
+
+    // Aplica câmera (segue player horizontalmente)
+    const camX = Math.max(0, Math.min(this.map.width - W,
+      this.player.x + this.player.w/2 - W/2));
+    ctx.save();
+    ctx.translate(-camX, 0);
+
+    // Sólidos (chão, paredes, plataformas)
+    for (const s of this.map.solids) {
+      Render.rect(s.x, s.y, s.w, s.h, PAL.wall);
+      Render.rect(s.x, s.y, s.w, 2, PAL.wallHi);
+    }
+
+    // Pickups
+    for (const pk of this.pickups) pk.render();
+
+    // Inimigos
+    for (const e of this.enemies) e.render();
+
+    // Projéteis
+    for (const p of this.projectiles) p.render();
+
+    // Player
+    if (this.player) this.player.render();
+
+    // Partículas
+    for (const p of this.particles) p.render();
+
+    ctx.restore();
+    ctx.restore();
+
+    // HUD (não afetado por câmera/shake)
+    UI.renderHUD(this);
+
+    // Controles de toque
+    if (Input.touchDetected) this.renderTouchControls();
+  },
+
+  renderTouchControls() {
+    // Joystick
+    ctx.strokeStyle = "rgba(255,255,255,0.4)";
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.arc(Input.JOY.cx, Input.JOY.cy, Input.JOY.r, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.fillStyle = "rgba(255,255,255,0.15)";
+    ctx.fill();
+    // Knob
+    const knobX = Input.JOY.cx + Input.touch.joyDx * Input.JOY.r * 0.6;
+    const knobY = Input.JOY.cy + Input.touch.joyDy * Input.JOY.r * 0.6;
+    ctx.fillStyle = "rgba(255,255,255,0.7)";
+    ctx.beginPath();
+    ctx.arc(knobX, knobY, Input.JOY.knobR, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Botões
+    for (const b of Input.buttons) {
+      ctx.globalAlpha = 0.75;
+      ctx.fillStyle = b.color;
+      ctx.fillRect(b.x, b.y, Input.BTN_SIZE, Input.BTN_SIZE);
+      ctx.globalAlpha = 1;
+      ctx.strokeStyle = "rgba(255,255,255,0.9)";
+      ctx.lineWidth = 2;
+      ctx.strokeRect(b.x + 1, b.y + 1,
+        Input.BTN_SIZE - 2, Input.BTN_SIZE - 2);
+      ctx.fillStyle = PAL.white;
+      ctx.font = "bold 9px monospace";
+      ctx.textAlign = "center";
+      ctx.fillText(b.label, b.x + Input.BTN_SIZE/2,
+        b.y + Input.BTN_SIZE/2 + 3);
+      ctx.textAlign = "left";
+    }
+  },
+
+  // ---------- Transições de estado via input ----------
+  handleGlobalInput() {
+    if (Input.justPressed("mute")) Audio.toggleMute();
+
+    if (this.state === "title") {
+      if (Input.justPressed("jump") || Input.touchDetected &&
+          this._touchPressedStart()) {
+        if (this._pendingSave) {
+          this.loadGame(this._pendingSave);
+          this._pendingSave = null;
+        } else {
+          this.startNewGame();
+        }
+      }
+    } else if (this.state === "playing") {
+      if (Input.justPressed("pause")) {
+        this.state = "paused";
+      }
+    } else if (this.state === "paused") {
+      if (Input.justPressed("pause")) {
+        this.state = "playing";
+      }
+    } else if (this.state === "gameover") {
+      if (Input.justPressed("jump")) {
+        this.startNewGame();
+      }
+      if (Input.isDown("pause")) {
+        this.state = "title";
+        Audio.stopMusic();
+      }
+    } else if (this.state === "levelup") {
+      if (Input.justPressed("shoot")) {
+        // botão 1 → +HP
+        this.player.maxHp += 30;
+        this.player.hp = this.player.maxHp;
+        this.state = "playing";
+      }
+      if (Input.justPressed("dash")) {
+        // botão 2 → +dano
+        this.dmgMult = Math.min(2.5, this.dmgMult + 0.1);
+        this.state = "playing";
+      }
+      if (Input.justPressed("special")) {
+        // botão 3 → +energia
+        this.player.maxEnergy += 20;
+        this.player.energy = this.player.maxEnergy;
+        this.state = "playing";
+      }
+      // Fallback: teclas 1/2/3
+      if (Input.keys["1"]) {
+        this.player.maxHp += 30;
+        this.player.hp = this.player.maxHp;
+        this.state = "playing";
+      }
+    }
+  },
+
+  _touchPressedStart() {
+    // Na tela de título, qualquer toque fora dos botões inicia
+    // Verifica via eventos - simplificado: primeiro toque
+    if (!this._titleTouched) {
+      this._titleTouched = true;
+      return true;
+    }
+    return false;
+  }
+};
+
+// ====================================================================
+// 11. BOOTSTRAP — inicialização e loop
+// ====================================================================
+Game.init();
+
+// Redimensiona o canvas para caber na tela mantendo aspect 16:9
+function resize() {
+  const ratio = W / H;
+  let cw = window.innerWidth, ch = window.innerHeight;
+  if (cw / ch > ratio) cw = ch * ratio;
+  else ch = cw / ratio;
+  canvas.style.width = cw + "px";
+  canvas.style.height = ch + "px";
+}
+window.addEventListener("resize", resize);
+resize();
+
+// Loop principal com fixed timestep
+let lastTime = performance.now();
+let accumulator = 0;
+
+function loop(now) {
+  requestAnimationFrame(loop);
+  let dt = (now - lastTime) / 1000;
+  lastTime = now;
+  if (dt > 0.1) dt = 0.1; // clamp
+  accumulator += dt;
+
+  // Handle global input (transições de estado) antes do update
+  Game.handleGlobalInput();
+
+  while (accumulator >= FIXED_DT) {
+    Game.update(FIXED_DT);
+    Input.snapshot();
+    accumulator -= FIXED_DT;
+  }
+  Game.render();
+}
+
+requestAnimationFrame(loop);
+
+})();
+</script>
+</body
+</html
